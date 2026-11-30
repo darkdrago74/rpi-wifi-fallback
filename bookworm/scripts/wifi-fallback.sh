@@ -73,8 +73,14 @@ log_error() { log_message "ERROR" "$@"; }
 log_debug() { log_message "DEBUG" "$@"; }
 
 # --- Self-healing: dependencies, configs, web server --------------------------
-REQUIRED_PKGS=(hostapd dnsmasq lighttpd lighttpd-mod-cgi iptables-persistent netfilter-persistent iw wireless-tools net-tools curl wpasupplicant)
+REQUIRED_PKGS=(hostapd dnsmasq lighttpd iptables-persistent netfilter-persistent iw wireless-tools net-tools curl wpasupplicant)
+# lighttpd-mod-cgi only exists on newer Debian (trixie+); on bookworm mod_cgi ships
+# inside the main lighttpd package - only require it if apt actually has it
+if [ "$(apt-cache policy lighttpd-mod-cgi 2>/dev/null | awk '/Candidate:/ {print $2}')" != "(none)" ] && [ -n "$(apt-cache policy lighttpd-mod-cgi 2>/dev/null | awk '/Candidate:/ {print $2}')" ]; then
+    REQUIRED_PKGS+=(lighttpd-mod-cgi)
+fi
 SHARE_DIR="/usr/local/share/wifi-fallback"   # backup copies of web files made by install.sh
+APT_LOCK="/run/wifi-fallback-apt.lock"
 
 ensure_dependencies() {
     local missing=()
@@ -84,11 +90,15 @@ ensure_dependencies() {
     done
     if [ ${#missing[@]} -gt 0 ]; then
         log_warn "Missing packages: ${missing[*]} - installing via apt..."
-        sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>/dev/null || true
-        if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"; then
-            log_info "Installed: ${missing[*]}"
+        # flock so the service loop and a manual --check never run apt concurrently
+        if flock -n "$APT_LOCK" sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>/dev/null; then
+            if flock -n "$APT_LOCK" sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"; then
+                log_info "Installed: ${missing[*]}"
+            else
+                log_error "Failed to install: ${missing[*]}"
+            fi
         else
-            log_error "Failed to install: ${missing[*]}"
+            log_debug "apt lock busy (another check running) - will retry next loop"
         fi
     fi
 }
@@ -167,12 +177,26 @@ EOF
 }
 
 ensure_webserver() {
-    # 1. lighttpd installed?
-    if ! command -v lighttpd >/dev/null 2>&1; then
-        log_warn "lighttpd not installed - installing..."
-        sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>/dev/null || true
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y lighttpd lighttpd-mod-cgi \
-            || { log_error "cannot install lighttpd"; return 1; }
+    # 1. lighttpd installed? (cgi module = package lighttpd-mod-cgi on trixie,
+    #    or built into lighttpd on bookworm as /usr/lib/lighttpd/mod_cgi.so)
+    local cgi_ok=false
+    dpkg -s lighttpd-mod-cgi >/dev/null 2>&1 && cgi_ok=true
+    [ -f /usr/lib/lighttpd/mod_cgi.so ] && cgi_ok=true
+    if ! command -v lighttpd >/dev/null 2>&1 || ! $cgi_ok; then
+        log_warn "lighttpd/cgi missing - installing..."
+        local pkgs=(lighttpd)
+        if [ "$(apt-cache policy lighttpd-mod-cgi 2>/dev/null | awk '/Candidate:/ {print $2}')" != "(none)" ] && [ -n "$(apt-cache policy lighttpd-mod-cgi 2>/dev/null | awk '/Candidate:/ {print $2}')" ]; then
+            pkgs+=(lighttpd-mod-cgi)
+        fi
+        if flock -n "$APT_LOCK" sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>/dev/null; then
+            flock -n "$APT_LOCK" sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" \
+                || { log_error "cannot install lighttpd"; return 1; }
+        fi
+    fi
+    # 1b. make sure the cgi module is enabled in lighttpd (bookworm: conf-enabled symlink)
+    if [ -f /usr/lib/lighttpd/mod_cgi.so ] && [ ! -e /etc/lighttpd/conf-enabled/10-cgi.conf ] && [ -f /etc/lighttpd/conf-available/10-cgi.conf ]; then
+        sudo ln -sf /etc/lighttpd/conf-available/10-cgi.conf /etc/lighttpd/conf-enabled/10-cgi.conf
+        log_info "Enabled lighttpd cgi module (10-cgi.conf)"
     fi
     # 2. correct fixed port? (port 80 belongs to the printer UI - nginx/Mainsail)
     if [ -f /etc/lighttpd/lighttpd.conf ] && ! grep -q "^server\.port *= *$WEB_PORT" /etc/lighttpd/lighttpd.conf; then
