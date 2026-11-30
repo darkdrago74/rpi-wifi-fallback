@@ -11,6 +11,7 @@
 #  - ensure_configs(): recreates /etc/hostapd/hostapd.conf, /etc/dnsmasq.conf and
 #    /etc/wifi-fallback.conf with sane defaults if missing (adaptable to fresh machines)
 #  - selfcheck(): logs a one-line health summary at startup and every loop
+#  - standalone mode: `sudo wifi-fallback.sh --check` repairs everything and prints SELFCHECK
 # Fixes (2026-11-17, debugged on voron02rpi):
 #  - FORCE_DISCONNECT is now truly one-shot (variable was persisting in memory after the
 #    sed removed it from the file -> re-triggered every loop)
@@ -56,6 +57,7 @@ nm_check() {
 }
 nm_check
 
+# ---------------------------------------------------------------------------
 # Enhanced logging
 log_message() {
     local level="$1"
@@ -140,6 +142,18 @@ cache-size=150
 no-negcache
 EOF
     fi
+    # let this script own wlan0 (NetworkManager must not fight it) - needed on fresh machines
+    if command -v nmcli >/dev/null 2>&1 && [ ! -f /etc/NetworkManager/conf.d/99-unmanaged-devices.conf ]; then
+        printf '[keyfile]\nunmanaged-devices=interface-name:%s\n' "$WIFI_INTERFACE" | sudo tee /etc/NetworkManager/conf.d/99-unmanaged-devices.conf > /dev/null
+        nmcli general reload 2>/dev/null || true
+        log_info "Set $WIFI_INTERFACE unmanaged in NetworkManager"
+    fi
+    # persistent IP forwarding (needed for hotspot internet sharing)
+    if [ ! -f /etc/sysctl.d/99-wifi-fallback.conf ]; then
+        echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-wifi-fallback.conf > /dev/null
+        sudo sysctl -p /etc/sysctl.d/99-wifi-fallback.conf > /dev/null 2>&1
+        log_info "Enabled persistent ip_forward"
+    fi
 }
 
 ensure_webserver() {
@@ -210,6 +224,14 @@ selfcheck() {
     elif is_hotspot_active; then mode="hotspot"
     fi
     log_info "SELFCHECK: packages=$pkgs_ok web=$web_ok(port $WEB_PORT) conf=$conf_ok hostapd_conf=$hostapd_ok dnsmasq_conf=$dnsmasq_ok mode=$mode"
+}
+
+# One-call self-heal used at startup and every main-loop iteration
+self_heal() {
+    ensure_dependencies
+    ensure_configs
+    ensure_webserver
+    selfcheck
 }
 
 # Get hotspot client count
@@ -517,6 +539,15 @@ stop_hotspot() {
     log_info "Hotspot stopped"
 }
 
+# Standalone check/repair mode (safe to run anytime, even while the service runs):
+#   sudo wifi-fallback.sh --check
+# Installs missing packages, recreates missing configs, installs/repairs/verifies
+# lighttpd on port $WEB_PORT, then prints a one-line SELFCHECK summary.
+if [ "$1" = "--check" ]; then
+    self_heal
+    exit 0
+fi
+
 # Main loop
 log_info "════════════════════════════════════════════════════════"
 log_info "WiFi Fallback Service v1.4 starting..."
@@ -550,8 +581,7 @@ while true; do
 
     # Self-heal every loop (cheap when healthy: no apt unless something is missing,
     # no restart unless lighttpd is down or not answering)
-    ensure_dependencies
-    ensure_webserver
+    self_heal
 
     # Reload configuration
     if [ -f "$CONFIG_FILE" ]; then
