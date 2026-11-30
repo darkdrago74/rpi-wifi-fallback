@@ -74,6 +74,20 @@ script uses only the broken wpa path for its whole lifetime.
    lease yet) never got forwarding rules. Now setup_nat is idempotent and re-run every loop
    while the hotspot is active; the external interface is detected dynamically (UP + has IP).
 
+## Fixes applied (v1.4, commits ec03c60 + 0c354a5)
+- The script is now FULLY AUTONOMOUS - no manual install needed:
+  - `ensure_dependencies()`: apt-installs any missing package (hostapd, dnsmasq,
+    lighttpd, lighttpd-mod-cgi, iptables, iw, ...) at startup and every loop.
+  - `ensure_webserver()`: installs lighttpd if missing, pins `server.port = 8088`
+    (80 belongs to nginx/Mainsail), enables cgi + the service, restores web files
+    from /usr/local/share/wifi-fallback if missing, and VERIFIES with a real HTTP
+    curl on 127.0.0.1:8088 (restarts and re-verifies if not answering).
+  - `ensure_configs()`: recreates /etc/wifi-fallback.conf, hostapd.conf, dnsmasq.conf
+    with defaults if missing, sets wlan0 unmanaged in NM, persistent ip_forward.
+  - `selfcheck()`: one-line SELFCHECK log at startup and every loop
+    (packages/web/conf/mode). Standalone mode: `sudo wifi-fallback.sh --check`.
+- install.sh now also backs up web files to /usr/local/share/wifi-fallback.
+
 ## Fixes applied (v1.3)
 - `scripts/wifi-fallback.sh`: all of the above + MAX_RETRIES 4->2, CHECK_INTERVAL 30->20,
   wpa auth wait 30->12 s, dhclient timeout 15->8 s, NM re-checked every loop, NM connect now

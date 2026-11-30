@@ -154,6 +154,16 @@ EOF
         sudo sysctl -p /etc/sysctl.d/99-wifi-fallback.conf > /dev/null 2>&1
         log_info "Enabled persistent ip_forward"
     fi
+    # hostapd/dnsmasq are started/stopped by this script on demand - they must
+    # NEVER autostart at boot, otherwise they fight over wlan0 with the script
+    if systemctl is-enabled --quiet hostapd 2>/dev/null; then
+        sudo systemctl disable hostapd 2>/dev/null || true
+        log_info "Disabled hostapd boot autostart (this script controls it)"
+    fi
+    if systemctl is-enabled --quiet dnsmasq 2>/dev/null; then
+        sudo systemctl disable dnsmasq 2>/dev/null || true
+        log_info "Disabled dnsmasq boot autostart (this script controls it)"
+    fi
 }
 
 ensure_webserver() {
@@ -655,6 +665,11 @@ while true; do
             wifi_connected=true
             connection_attempts=0
             pending_wifi_switch=false
+            # stale hostapd from a boot autostart would fight over wlan0 - kill it
+            if pgrep hostapd >/dev/null && ! is_hotspot_active; then
+                log_warn "hostapd running while on wifi - stopping it"
+                sudo systemctl stop hostapd 2>/dev/null || sudo killall hostapd 2>/dev/null || true
+            fi
         elif is_hotspot_active; then
             hotspot_active=true
             setup_nat   # keep NAT rules fresh while serving the hotspot
